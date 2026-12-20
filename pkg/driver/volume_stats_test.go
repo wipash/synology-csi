@@ -11,7 +11,6 @@ import (
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"golang.org/x/sys/unix"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 	"k8s.io/mount-utils"
 
 	"github.com/SynologyOpenSource/synology-csi/pkg/interfaces"
@@ -76,13 +75,6 @@ func newStatsNodeServer(t *testing.T, svc interfaces.IDsmService, mounted bool) 
 		dsmService: svc,
 		Mounter:    &mount.SafeFormatAndMount{Interface: mount.NewFakeMounter(mps)},
 	}, dir
-}
-
-func wantCode(t *testing.T, err error, want codes.Code) {
-	t.Helper()
-	if st, _ := status.FromError(err); st.Code() != want {
-		t.Fatalf("expected %v, got %v", want, err)
-	}
 }
 
 func TestVolumeStatsForBlockVolumeDoesNotQueryDsm(t *testing.T) {
