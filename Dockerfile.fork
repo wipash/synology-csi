@@ -1,0 +1,6 @@
+# Use the Alpine runtime that supplies the node's filesystem and iSCSI tools.
+FROM docker.io/synology/synology-csi@sha256:8aa84848187648a65c899f54e96061d3f22cdba0ad8926d770b431d4b274406f
+ARG REVISION
+LABEL org.opencontainers.image.source="https://github.com/wipash/synology-csi" \
+      org.opencontainers.image.revision="${REVISION}"
+COPY synology-csi-driver /synology-csi-driver

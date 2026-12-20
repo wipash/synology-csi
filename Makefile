@@ -30,6 +30,14 @@ bin/synology-csi-driver: bin FORCE
 	@echo "Compiling $@…"
 	@$(BUILD_ENV) go build -v -ldflags $(BUILD_FLAGS) -o $@ ./
 
+CONTAINER_ENGINE ?= docker
+REVISION = $(shell git rev-parse HEAD)
+FORK_IMAGE ?= ghcr.io/wipash/synology-csi:$(REVISION)
+
+.PHONY: fork-image
+fork-image: bin/synology-csi-driver
+	$(CONTAINER_ENGINE) build -f Dockerfile.fork --build-arg REVISION=$(REVISION) -t $(FORK_IMAGE) bin
+
 .PHONY: docker-build
 docker-build:
 	docker build -f Dockerfile -t $(IMAGE_TAG) .
