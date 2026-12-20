@@ -31,5 +31,8 @@ jobs:
         with:
           go-version-file: 'go.mod'
 
+      - name: Test driver packages
+        run: go test -race ./pkg/...
+
       - name: Build binary
         run: make build
