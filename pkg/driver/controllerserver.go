@@ -454,7 +454,10 @@ func (cs *controllerServer) CreateSnapshot(ctx context.Context, req *csi.CreateS
 	}
 
 	// idempotency
-	orgSnap := cs.dsmService.GetSnapshotByName(snapshotName)
+	orgSnap, err := cs.dsmService.GetSnapshotByName(snapshotName)
+	if err != nil {
+		return nil, err
+	}
 	if orgSnap != nil {
 		// already existed
 		if orgSnap.ParentUuid != srcVolId {
@@ -509,6 +512,9 @@ func (cs *controllerServer) DeleteSnapshot(ctx context.Context, req *csi.DeleteS
 
 	err := cs.dsmService.DeleteSnapshot(snapshotId)
 	if err != nil {
+		if status.Code(err) == codes.Unavailable {
+			return nil, err
+		}
 		return nil, status.Errorf(codes.Internal, fmt.Sprintf("Failed to DeleteSnapshot(%s), err: %v", snapshotId, err))
 	}
 
@@ -534,7 +540,11 @@ func (cs *controllerServer) ListSnapshots(ctx context.Context, req *csi.ListSnap
 	if srcVolId != "" {
 		snapshots = cs.dsmService.ListSnapshots(srcVolId)
 	} else {
-		snapshots = cs.dsmService.ListAllSnapshots()
+		var err error
+		snapshots, err = cs.dsmService.ListAllSnapshots()
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	sort.Sort(models.BySnapshotAndParentUuid(snapshots))

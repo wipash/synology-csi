@@ -4,6 +4,7 @@ package webapi
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"strconv"
@@ -105,7 +106,7 @@ func errCodeMapping(errCode int, oriErr error) error {
 	}
 
 	if errCode > 18990000 {
-		return utils.IscsiDefaultError{errCode}
+		return utils.IscsiDefaultError{ErrCode: errCode}
 	}
 	return oriErr
 }
@@ -428,27 +429,44 @@ func (dsm *DSM) SnapshotGet(snapshotUuid string) (SnapshotInfo, error) {
 	return info.Snapshot, nil
 }
 
+var ErrSnapshotListIncomplete = errors.New("incomplete iSCSI snapshot list")
+
+// An empty parent requests every LUN. The count distinguishes an empty
+// inventory from a truncated response or a DSM that requires a source LUN.
 func (dsm *DSM) SnapshotList(lunUuid string) ([]SnapshotInfo, error) {
 	params := url.Values{}
 	params.Add("api", "SYNO.Core.ISCSI.LUN")
 	params.Add("method", "list_snapshot")
 	params.Add("version", "1")
-	params.Add("src_lun_uuid", strconv.Quote(lunUuid))
+	if lunUuid != "" {
+		params.Add("src_lun_uuid", strconv.Quote(lunUuid))
+	}
 
-	type Infos struct {
+	var infos struct {
+		Count     *int           `json:"count"`
 		Snapshots []SnapshotInfo `json:"snapshots"`
 	}
-
-	resp, err := dsm.sendRequest("", &Infos{}, params, "webapi/entry.cgi")
+	resp, err := dsm.sendRequest("", &infos, params, "webapi/entry.cgi")
 	if err != nil {
+		// Only missing parameters warrant retrying per LUN. A busy DSM
+        // would otherwise get a request for every mapped LUN.
+        if lunUuid == "" && (resp.ErrorCode == 101 || resp.ErrorCode == 114) {
+			return nil, ErrSnapshotListIncomplete
+		}
 		return nil, errCodeMapping(resp.ErrorCode, err)
 	}
-
-	infos, ok := resp.Data.(*Infos)
-	if !ok {
-		return nil, fmt.Errorf("Failed to assert response to %T", &Infos{})
+	if infos.Count == nil {
+		if lunUuid == "" || infos.Snapshots == nil {
+			return nil, ErrSnapshotListIncomplete
+		}
+	} else if *infos.Count != len(infos.Snapshots) {
+		return nil, ErrSnapshotListIncomplete
 	}
-
+	for _, snap := range infos.Snapshots {
+		if snap.ParentUuid == "" || snap.Uuid == "" {
+			return nil, ErrSnapshotListIncomplete
+		}
+	}
 	return infos.Snapshots, nil
 }
 
