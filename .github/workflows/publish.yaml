@@ -1,0 +1,39 @@
+name: Publish fork image
+
+on:
+  push:
+    branches: [main, perf/snapshot-lookups]
+    paths:
+      - .github/workflows/publish.yaml
+      - Dockerfile.fork
+      - Makefile
+      - go.mod
+      - go.sum
+      - main.go
+      - pkg/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    if: github.repository == 'wipash/synology-csi'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6.1.0
+        with:
+          go-version: stable
+      - run: go test -race ./pkg/...
+      - run: go vet ./...
+      - run: make fork-image
+      - name: Push the tested revision
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker push "ghcr.io/wipash/synology-csi:$GITHUB_SHA"
