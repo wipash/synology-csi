@@ -1027,9 +1027,8 @@ func (ns *nodeServer) lookupVolume(volumeId string) (*models.K8sVolumeRespSpec, 
 // nil if the target cannot be told or is not one to act on, which leaves the
 // unstage with nothing to go on, exactly as for a volume staged without a record.
 //
-// An error means the target is known but could not be recorded: unmounting
-// would lose it, so the unstage must not go on. Nothing has changed yet, and
-// kubelet will retry.
+// If only the mount can identify the target, save it before unmounting
+// so a retry can still log out.
 func (ns *nodeServer) recordMountedTarget(volumeId, stagingTargetPath string, dsmVolume *models.K8sVolumeRespSpec) (*iscsiStageRecord, error) {
 	mounted, mountErr := mountedIscsiTarget(ns.Mounter.Interface, stagingTargetPath, sysfsRoot)
 	if mountErr != nil {
@@ -1053,8 +1052,9 @@ func (ns *nodeServer) recordMountedTarget(volumeId, stagingTargetPath string, ds
 				stagingTargetPath, volumeId, mounted.Iqn, mounted.Lun, record.Iqn, record.MappingIndex)
 		}
 		if err := ns.stageRecords.write(record); err != nil {
-			return nil, status.Errorf(codes.Internal,
-				"Couldn't record target[%s] of volume[%s] before unmounting it: %v", record.Iqn, volumeId, err)
+			// DSM can identify the target without a local record while the LUN exists.
+			log.Warnf("Could not save target[%s] for volume[%s] before unmount, using DSM: %v", record.Iqn, volumeId, err)
+			return nil, nil
 		}
 		return &record, nil
 	}

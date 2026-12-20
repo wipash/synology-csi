@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 
 	log "github.com/sirupsen/logrus"
 	"k8s.io/mount-utils"
@@ -186,7 +187,8 @@ func (r stageRecords) remove(volumeId string) error {
 	if r.dir == "" {
 		return nil
 	}
-	if err := os.Remove(r.path(volumeId)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	// A non-directory parent also rules out a record at this path.
+	if err := os.Remove(r.path(volumeId)); err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
 		return err
 	}
 	return nil

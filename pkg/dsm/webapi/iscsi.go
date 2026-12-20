@@ -448,7 +448,9 @@ func (dsm *DSM) SnapshotList(lunUuid string) ([]SnapshotInfo, error) {
 	}
 	resp, err := dsm.sendRequest("", &infos, params, "webapi/entry.cgi")
 	if err != nil {
-		if lunUuid == "" && resp.ErrorCode == 101 {
+		// Only missing parameters warrant retrying per LUN. A busy DSM
+        // would otherwise get a request for every mapped LUN.
+        if lunUuid == "" && (resp.ErrorCode == 101 || resp.ErrorCode == 114) {
 			return nil, ErrSnapshotListIncomplete
 		}
 		return nil, errCodeMapping(resp.ErrorCode, err)

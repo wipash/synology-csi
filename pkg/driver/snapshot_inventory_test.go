@@ -20,10 +20,12 @@ import (
 )
 
 type snapshotDSM struct {
-	calls, creates, deletes atomic.Int32
-	created                 atomic.Bool
-	partial, unavailable    bool
-	omitLUN, requireParent  bool
+	calls, creates, deletes       atomic.Int32
+	created                       atomic.Bool
+	partial, unavailable, omitLUN bool
+	listFailure, getFailure       bool
+	goneLUN                       string
+	bulkError                     int
 }
 
 func (d *snapshotDSM) controller(t *testing.T, n int) *controllerServer {
@@ -51,11 +53,31 @@ func (d *snapshotDSM) controller(t *testing.T, n int) *controllerServer {
 		case "SYNO.Core.ISCSI.Target.list":
 			data["targets"] = []webapi.TargetInfo{{MappedLuns: mappings}}
 		case "SYNO.Core.ISCSI.LUN.list":
+			if d.listFailure {
+				http.Error(w, "DSM busy", http.StatusServiceUnavailable)
+				return
+			}
 			data["luns"] = luns
-			if d.omitLUN {
+			if d.goneLUN != "" {
+				var listed []webapi.LunInfo
+				for _, lun := range luns {
+					if lun.Uuid != d.goneLUN {
+						listed = append(listed, lun)
+					}
+				}
+				data["luns"] = listed
+			} else if d.omitLUN {
 				data["luns"] = luns[1:]
 			}
 		case "SYNO.Core.ISCSI.LUN.get":
+			if d.getFailure {
+				http.Error(w, "DSM busy", http.StatusServiceUnavailable)
+				return
+			}
+			if d.goneLUN != "" && q.Get("uuid") == strconv.Quote(d.goneLUN) {
+				fmt.Fprint(w, `{"success":false,"error":{"code":18990531}}`)
+				return
+			}
 			for _, lun := range luns {
 				if q.Get("uuid") == strconv.Quote(lun.Uuid) {
 					data["lun"] = lun
@@ -69,8 +91,8 @@ func (d *snapshotDSM) controller(t *testing.T, n int) *controllerServer {
 			parent := q.Get("src_lun_uuid")
 			snapshots := []webapi.SnapshotInfo{}
 			if parent == "" {
-				if d.requireParent {
-					fmt.Fprint(w, `{"success":false,"error":{"code":101}}`)
+				if d.bulkError != 0 {
+					fmt.Fprintf(w, `{"success":false,"error":{"code":%d}}`, d.bulkError)
 					return
 				}
 				snapshots = append(snapshots,
@@ -153,10 +175,12 @@ func TestSnapshotInventoryCost(t *testing.T) {
 func TestSnapshotInventoryIdempotency(t *testing.T) {
 	ctx := context.Background()
 	for name, d := range map[string]*snapshotDSM{
-		"bulk":                    {},
-		"truncated snapshot list": {partial: true},
-		"missing mapped LUN":      {omitLUN: true},
-		"parent required":         {requireParent: true},
+		"bulk":                      {},
+		"truncated snapshot list":   {partial: true},
+		"missing mapped LUN":        {omitLUN: true},
+		"parent required":           {bulkError: 101},
+		"missing parameter":         {bulkError: 114},
+		"unrelated LUN disappeared": {goneLUN: "lun-1"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			d.created.Store(true)
@@ -186,16 +210,41 @@ func TestSnapshotInventoryIdempotency(t *testing.T) {
 }
 
 func TestSnapshotInventoryUnavailable(t *testing.T) {
-	d := &snapshotDSM{unavailable: true}
+	for name, d := range map[string]*snapshotDSM{
+		"list snapshots":  {unavailable: true},
+		"list LUNs":       {listFailure: true},
+		"get omitted LUN": {omitLUN: true, getFailure: true},
+		"DSM busy":        {bulkError: 109},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cs := d.controller(t, 2)
+			ctx := context.Background()
+			_, err := cs.CreateSnapshot(ctx, &csi.CreateSnapshotRequest{Name: "backup", SourceVolumeId: "lun-0"})
+			wantCode(t, err, codes.Unavailable)
+			_, err = cs.DeleteSnapshot(ctx, &csi.DeleteSnapshotRequest{SnapshotId: "snap"})
+			wantCode(t, err, codes.Unavailable)
+			_, err = cs.ListSnapshots(ctx, &csi.ListSnapshotsRequest{})
+			wantCode(t, err, codes.Unavailable)
+			if d.creates.Load() != 0 || d.deletes.Load() != 0 {
+				t.Fatal("changed snapshots with incomplete inventory")
+			}
+		})
+	}
+}
+
+func TestSnapshotWhileAnotherMappedLUNDisappears(t *testing.T) {
+	d := &snapshotDSM{goneLUN: "lun-1"}
 	cs := d.controller(t, 2)
 	ctx := context.Background()
-	_, err := cs.CreateSnapshot(ctx, &csi.CreateSnapshotRequest{Name: "backup", SourceVolumeId: "lun-0"})
-	wantCode(t, err, codes.Unavailable)
-	_, err = cs.DeleteSnapshot(ctx, &csi.DeleteSnapshotRequest{SnapshotId: "snap"})
-	wantCode(t, err, codes.Unavailable)
-	_, err = cs.ListSnapshots(ctx, &csi.ListSnapshotsRequest{})
-	wantCode(t, err, codes.Unavailable)
-	if d.creates.Load() != 0 || d.deletes.Load() != 0 {
-		t.Fatal("changed snapshots with incomplete inventory")
+	if vol, err := cs.dsmService.GetVolume("lun-1"); err != nil || vol != nil {
+		t.Fatalf("expected confirmed absence, got %v, %v", vol, err)
+	}
+	resp, err := cs.CreateSnapshot(ctx, &csi.CreateSnapshotRequest{Name: "backup", SourceVolumeId: "lun-0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = cs.DeleteSnapshot(ctx, &csi.DeleteSnapshotRequest{SnapshotId: resp.GetSnapshot().GetSnapshotId()})
+	if err != nil || d.creates.Load() != 1 || d.deletes.Load() != 1 {
+		t.Fatalf("create/delete: %v, creates=%d deletes=%d", err, d.creates.Load(), d.deletes.Load())
 	}
 }

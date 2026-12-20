@@ -818,6 +818,10 @@ func (service *DsmService) listISCSIVolumes(dsmIp string) (infos []*models.K8sVo
 				if !ok {
 					// DSM can omit a mapped LUN from the type-filtered list.
 					lun, err = dsm.LunGet(mapping.LunUuid)
+                    // A temporary volume can disappear between TargetList and LunList.
+                    if errors.Is(err, utils.NoSuchLunError("")) {
+                        continue
+                    }
 					if err != nil {
 						listErr = errors.Join(listErr, fmt.Errorf("DSM[%s] failed to get LUN(%s): %w", dsm.Ip, mapping.LunUuid, err))
 						continue

@@ -448,3 +448,22 @@ func TestVolumeLocks(t *testing.T) {
 		t.Error("a released volume must be lockable")
 	}
 }
+
+func TestUnstageWithKnownTargetAndUnwritableRecord(t *testing.T) {
+	dev := useFakeSysfs(t, sysfsIqn)
+	e := &recordingExecutor{sessionOutput: sessionLine(sysfsIqn)}
+	v := newStagedVolume(t, dev, e, &volumeService{volume: iscsiVolume(sysfsIqn)})
+	blocker := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(blocker, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	v.ns.stageRecords.dir = filepath.Join(blocker, "stage")
+
+	if err := v.unstage(); err != nil {
+		t.Fatal(err)
+	}
+	if notMount, err := v.ns.Mounter.Interface.IsLikelyNotMountPoint(v.staging); err != nil || !notMount {
+		t.Fatalf("expected unmount with DSM target available, got %v, %v", notMount, err)
+	}
+	wantLoggedOut(t, e, sysfsIqn)
+}
