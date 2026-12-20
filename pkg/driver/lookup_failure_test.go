@@ -62,13 +62,15 @@ func (s *lookupFailingService) ExpandVolume(volId string, newSize int64) (*model
 func (s *lookupFailingService) CreateSnapshot(spec *models.CreateK8sVolumeSnapshotSpec) (*models.K8sSnapshotRespSpec, error) {
 	return nil, nil
 }
-func (s *lookupFailingService) DeleteSnapshot(snapshotUuid string) error        { return nil }
-func (s *lookupFailingService) ListAllSnapshots() []*models.K8sSnapshotRespSpec { return nil }
+func (s *lookupFailingService) DeleteSnapshot(snapshotUuid string) error { return nil }
+func (s *lookupFailingService) ListAllSnapshots() ([]*models.K8sSnapshotRespSpec, error) {
+	return nil, errListIncomplete
+}
 func (s *lookupFailingService) ListSnapshots(volId string) []*models.K8sSnapshotRespSpec {
 	return nil
 }
-func (s *lookupFailingService) GetSnapshotByName(snapshotName string) *models.K8sSnapshotRespSpec {
-	return nil
+func (s *lookupFailingService) GetSnapshotByName(snapshotName string) (*models.K8sSnapshotRespSpec, error) {
+	return nil, errListIncomplete
 }
 
 // testDriver mirrors the access modes the real driver registers, so requests

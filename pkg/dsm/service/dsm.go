@@ -634,7 +634,10 @@ func (service *DsmService) CreateVolume(spec *models.CreateK8sVolumeSpec) (*mode
 
 	if spec.SourceSnapshotId != "" {
 		/* Create volume by snapshot */
-		snapshot := service.GetSnapshotByUuid(spec.SourceSnapshotId)
+		snapshot, err := service.GetSnapshotByUuid(spec.SourceSnapshotId)
+		if err != nil {
+			return nil, err
+		}
 		if snapshot == nil {
 			return nil, status.Errorf(codes.NotFound, fmt.Sprintf("No such snapshot id: %s", spec.SourceSnapshotId))
 		}
@@ -797,14 +800,28 @@ func (service *DsmService) listISCSIVolumes(dsmIp string) (infos []*models.K8sVo
 			continue
 		}
 
+		if len(targetInfos) == 0 {
+			continue
+		}
+		luns, err := dsm.LunList()
+		if err != nil {
+			listErr = errors.Join(listErr, fmt.Errorf("DSM[%s] failed to list LUNs: %w", dsm.Ip, err))
+			continue
+		}
+		byID := make(map[string]webapi.LunInfo, len(luns))
+		for _, lun := range luns {
+			byID[lun.Uuid] = lun
+		}
 		for _, target := range targetInfos {
-			// TODO: use target.ConnectedSessions to filter targets
 			for _, mapping := range target.MappedLuns {
-				lun, err := dsm.LunGet(mapping.LunUuid)
-				if err != nil {
-					log.Errorf("[%s] Failed to get LUN(%s): %v", dsm.Ip, mapping.LunUuid, err)
-					listErr = errors.Join(listErr, fmt.Errorf("DSM[%s] failed to get LUN(%s): %w", dsm.Ip, mapping.LunUuid, err))
-					continue
+				lun, ok := byID[mapping.LunUuid]
+				if !ok {
+					// DSM can omit a mapped LUN from the type-filtered list.
+					lun, err = dsm.LunGet(mapping.LunUuid)
+					if err != nil {
+						listErr = errors.Join(listErr, fmt.Errorf("DSM[%s] failed to get LUN(%s): %w", dsm.Ip, mapping.LunUuid, err))
+						continue
+					}
 				}
 
 				if !strings.HasPrefix(lun.Name, models.DevicePrefix) {
@@ -901,14 +918,17 @@ func (service *DsmService) findVolume(
 	return nil, nil
 }
 
-func (service *DsmService) GetSnapshotByName(snapshotName string) *models.K8sSnapshotRespSpec {
-	snaps := service.ListAllSnapshots()
+func (service *DsmService) GetSnapshotByName(snapshotName string) (*models.K8sSnapshotRespSpec, error) {
+	snaps, err := service.ListAllSnapshots()
+	if err != nil {
+		return nil, err
+	}
 	for _, snap := range snaps {
 		if snap.Name == snapshotName {
-			return snap
+			return snap, nil
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 func (service *DsmService) ExpandVolume(volId string, newSize int64) (*models.K8sVolumeRespSpec, error) {
@@ -1002,11 +1022,14 @@ func (service *DsmService) CreateSnapshot(spec *models.CreateK8sVolumeSnapshotSp
 			return nil, status.Errorf(codes.Internal, fmt.Sprintf("Failed to SnapshotCreate(%s), err: %v", srcVolId, err))
 		}
 
-		if snapshot := service.getISCSISnapshot(snapshotUuid); snapshot != nil {
-			return snapshot, nil
+		info, err := dsm.SnapshotGet(snapshotUuid)
+		if err != nil {
+			return nil, status.Errorf(codes.Unavailable, "Failed to read snapshot %s: %v", snapshotUuid, err)
 		}
-
-		return nil, status.Errorf(codes.NotFound, fmt.Sprintf("Failed to get iscsi snapshot (%s). Not found", snapshotUuid))
+		if info.Uuid != snapshotUuid || info.ParentUuid != srcVolId {
+			return nil, status.Errorf(codes.Internal, "Unexpected snapshot or parent for %s", snapshotUuid)
+		}
+		return DsmSanSnapshotToK8sSnapshot(dsm.Ip, info, utils.ProtocolIscsi), nil
 	} else if k8sVolume.Protocol == utils.ProtocolSmb || k8sVolume.Protocol == utils.ProtocolNfs {
 		snapshotSpec := webapi.ShareSnapshotCreateSpec{
 			ShareName: k8sVolume.Share.Name,
@@ -1058,18 +1081,24 @@ func (service *DsmService) CreateSnapshot(spec *models.CreateK8sVolumeSnapshotSp
 	return nil, status.Error(codes.InvalidArgument, "Unsupported volume protocol")
 }
 
-func (service *DsmService) GetSnapshotByUuid(snapshotUuid string) *models.K8sSnapshotRespSpec {
-	snaps := service.ListAllSnapshots()
+func (service *DsmService) GetSnapshotByUuid(snapshotUuid string) (*models.K8sSnapshotRespSpec, error) {
+	snaps, err := service.ListAllSnapshots()
+	if err != nil {
+		return nil, err
+	}
 	for _, snap := range snaps {
 		if snap.Uuid == snapshotUuid {
-			return snap
+			return snap, nil
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 func (service *DsmService) DeleteSnapshot(snapshotUuid string) error {
-	snapshot := service.GetSnapshotByUuid(snapshotUuid)
+	snapshot, err := service.GetSnapshotByUuid(snapshotUuid)
+	if err != nil {
+		return err
+	}
 	if snapshot == nil {
 		return nil
 	}
@@ -1114,36 +1143,51 @@ func (service *DsmService) DeleteSnapshot(snapshotUuid string) error {
 	return nil
 }
 
-func (service *DsmService) listISCSISnapshotsByDsm(dsm *webapi.DSM) (infos []*models.K8sSnapshotRespSpec) {
+func (service *DsmService) listISCSISnapshotsByDsm(dsm *webapi.DSM) ([]*models.K8sSnapshotRespSpec, error) {
 	volumes, err := service.listISCSIVolumes(dsm.Ip)
-	if err != nil {
-		log.Errorf("[%s] Volume list was incomplete while listing snapshots: %v", dsm.Ip, err)
+	if err != nil || len(volumes) == 0 {
+		return nil, err
 	}
+	// The unfiltered API includes snapshots of unmapped and non-CSI LUNs.
+	parents := make(map[string]bool, len(volumes))
 	for _, volume := range volumes {
-		lunInfo := volume.Lun
-		lunSnaps, err := dsm.SnapshotList(lunInfo.Uuid)
-		if err != nil {
-			log.Errorf("[%s] Failed to list LUN[%s] snapshots: %v", dsm.Ip, lunInfo.Uuid, err)
-			continue
-		}
+		parents[volume.VolumeId] = true
+	}
 
-		for _, info := range lunSnaps {
-			infos = append(infos, DsmSanSnapshotToK8sSnapshot(dsm.Ip, info, utils.ProtocolIscsi))
+	snapshots, err := dsm.SnapshotList("")
+	if errors.Is(err, webapi.ErrSnapshotListIncomplete) {
+		for parent := range parents {
+			items, err := dsm.SnapshotList(parent)
+			if err != nil {
+				return nil, fmt.Errorf("list snapshots for LUN %s: %w", parent, err)
+			}
+			snapshots = append(snapshots, items...)
+		}
+	} else if err != nil {
+		return nil, err
+	}
+
+	var infos []*models.K8sSnapshotRespSpec
+	for _, snap := range snapshots {
+		if parents[snap.ParentUuid] {
+			infos = append(infos, DsmSanSnapshotToK8sSnapshot(dsm.Ip, snap, utils.ProtocolIscsi))
 		}
 	}
-	return
+	return infos, nil
 }
 
-func (service *DsmService) ListAllSnapshots() []*models.K8sSnapshotRespSpec {
+func (service *DsmService) ListAllSnapshots() ([]*models.K8sSnapshotRespSpec, error) {
 	var allInfos []*models.K8sSnapshotRespSpec
-
 	for _, dsm := range service.dsms {
-		allInfos = append(allInfos, service.listISCSISnapshotsByDsm(dsm)...)
+		snapshots, err := service.listISCSISnapshotsByDsm(dsm)
+		if err != nil {
+			return nil, status.Errorf(codes.Unavailable, "DSM[%s] failed to list iSCSI snapshots: %v", dsm.Ip, err)
+		}
+		allInfos = append(allInfos, snapshots...)
 		allInfos = append(allInfos, service.listSMBorNFSSnapshotsByDsm(dsm)...)
 		allInfos = append(allInfos, service.listNVMeSnapshotsByDsm(dsm)...)
 	}
-
-	return allInfos
+	return allInfos, nil
 }
 
 func (service *DsmService) ListSnapshots(volId string) []*models.K8sSnapshotRespSpec {
@@ -1226,17 +1270,4 @@ func DsmSanSnapshotToK8sSnapshot(dsmIp string, info webapi.SnapshotInfo, protoco
 		RootPath: info.RootPath,
 		Protocol: protocol,
 	}
-}
-
-func (service *DsmService) getISCSISnapshot(snapshotUuid string) *models.K8sSnapshotRespSpec {
-	for _, dsm := range service.dsms {
-		snapshots := service.listISCSISnapshotsByDsm(dsm)
-		for _, snap := range snapshots {
-			if snap.Uuid == snapshotUuid {
-				return snap
-			}
-		}
-	}
-
-	return nil
 }

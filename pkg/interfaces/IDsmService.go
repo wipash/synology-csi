@@ -26,8 +26,8 @@ type IDsmService interface {
 	ExpandVolume(volId string, newSize int64) (*models.K8sVolumeRespSpec, error)
 	CreateSnapshot(spec *models.CreateK8sVolumeSnapshotSpec) (*models.K8sSnapshotRespSpec, error)
 	DeleteSnapshot(snapshotUuid string) error
-	ListAllSnapshots() []*models.K8sSnapshotRespSpec
+	ListAllSnapshots() ([]*models.K8sSnapshotRespSpec, error)
 	ListSnapshots(volId string) []*models.K8sSnapshotRespSpec
 	GetVolumeByName(volName string) (*models.K8sVolumeRespSpec, error)
-	GetSnapshotByName(snapshotName string) *models.K8sSnapshotRespSpec
+	GetSnapshotByName(snapshotName string) (*models.K8sSnapshotRespSpec, error)
 }
